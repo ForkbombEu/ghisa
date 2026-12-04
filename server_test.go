@@ -9,6 +9,11 @@ import (
 	"testing"
 )
 
+const (
+	allowHeaders  = "Accept, Accept-Language, Authorization, Content-Type, DPoP, OAuth-Client-Attestation, OAuth-Client-Attestation-PoP"
+	exposeHeaders = "DPoP-Nonce, WWW-Authenticate, OAuth-Client-Attestation-Challenge, Retry-After, Location"
+)
+
 func newTestRequest(method, targetURL, body string) *http.Request {
 	req := httptest.NewRequest(method, "/?url="+url.QueryEscape(targetURL), strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -22,8 +27,14 @@ func checkCorsHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	if w.Header().Get("Access-Control-Allow-Methods") != "GET, POST, OPTIONS" {
 		t.Error("CORS header Access-Control-Allow-Methods is missing or incorrect")
 	}
-	if w.Header().Get("Access-Control-Allow-Headers") != "Content-Type, Authorization" {
+	if w.Header().Get("Access-Control-Allow-Headers") != allowHeaders {
 		t.Error("CORS header Access-Control-Allow-Headers is missing or incorrect")
+	}
+	if w.Header().Get("Access-Control-Expose-Headers") != exposeHeaders {
+		t.Error("CORS header Access-Control-Expose-Headers is missing or incorrect")
+	}
+	if w.Header().Get("Access-Control-Max-Age") != "600" {
+		t.Error("CORS header Access-Control-Max-Age is missing or incorrect")
 	}
 }
 
@@ -203,5 +214,75 @@ func TestProxyHandlerForwardsRequestCookie(t *testing.T) {
 	body, _ := io.ReadAll(w.Result().Body)
 	if string(body) != "TS0114f86e=abc123" {
 		t.Errorf("expected request cookie forwarded upstream, got %q", string(body))
+	}
+}
+
+func TestProxyHandlerPreflightCorsHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodOptions, "/", nil)
+	w := httptest.NewRecorder()
+
+	proxyHandler(w, req)
+
+	checkCorsHeaders(t, w)
+	if !strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "DPoP") {
+		t.Error("preflight must allow the DPoP header")
+	}
+}
+
+func TestProxyHandlerExposesResponseHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	defer backend.Close()
+
+	req := newTestRequest(http.MethodGet, backend.URL, "")
+	w := httptest.NewRecorder()
+
+	proxyHandler(w, req)
+
+	checkCorsHeaders(t, w)
+	for _, name := range []string{"DPoP-Nonce", "WWW-Authenticate", "OAuth-Client-Attestation-Challenge", "Retry-After", "Location"} {
+		if !strings.Contains(w.Header().Get("Access-Control-Expose-Headers"), name) {
+			t.Errorf("Access-Control-Expose-Headers must include %s", name)
+		}
+	}
+}
+
+func TestProxyHandlerErrorResponseHasCorsHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+
+	proxyHandler(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("Expected status 400, got %d", w.Code)
+	}
+	checkCorsHeaders(t, w)
+}
+
+func TestProxyHandlerReplacesUpstreamCorsHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "https://upstream.example")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Foo")
+		w.Header().Set("DPoP-Nonce", "abc")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	req := newTestRequest(http.MethodGet, backend.URL, "")
+	w := httptest.NewRecorder()
+
+	proxyHandler(w, req)
+
+	origins := w.Header().Values("Access-Control-Allow-Origin")
+	if len(origins) != 1 || origins[0] != "*" {
+		t.Errorf("expected exactly one Access-Control-Allow-Origin '*', got %q", origins)
+	}
+	expose := w.Header().Values("Access-Control-Expose-Headers")
+	if len(expose) != 1 || expose[0] != exposeHeaders {
+		t.Errorf("expected only ghisa's Access-Control-Expose-Headers, got %q", expose)
+	}
+	if w.Header().Get("DPoP-Nonce") != "abc" {
+		t.Errorf("expected upstream DPoP-Nonce forwarded, got %q", w.Header().Get("DPoP-Nonce"))
 	}
 }

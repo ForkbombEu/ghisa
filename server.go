@@ -14,10 +14,19 @@ import (
 	"time"
 )
 
-func proxyHandler(w http.ResponseWriter, r *http.Request) {
+// setCORSHeaders sets the only CORS headers ghisa emits. The allow list covers
+// the DPoP and wallet-attestation headers OpenID4VC browser wallets send; the
+// expose list covers the response headers they must be able to read.
+func setCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Accept, Accept-Language, Authorization, Content-Type, DPoP, OAuth-Client-Attestation, OAuth-Client-Attestation-PoP")
+	w.Header().Set("Access-Control-Expose-Headers", "DPoP-Nonce, WWW-Authenticate, OAuth-Client-Attestation-Challenge, Retry-After, Location")
+	w.Header().Set("Access-Control-Max-Age", "600")
+}
+
+func proxyHandler(w http.ResponseWriter, r *http.Request) {
+	setCORSHeaders(w)
 
 	if r.Method == "OPTIONS" {
 		return
@@ -66,6 +75,10 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	for key, values := range resp.Header {
+		// Upstream CORS headers would duplicate ghisa's own, which browsers reject.
+		if strings.HasPrefix(strings.ToLower(key), "access-control-") {
+			continue
+		}
 		for _, value := range values {
 			if strings.EqualFold(key, "Set-Cookie") {
 				value = stripCookieDomain(value)
